@@ -82,7 +82,7 @@ Docker Compose starts all 5 microservices, 3 isolated PostgreSQL databases, and 
 #### 🪟 Windows (PowerShell)
 ```powershell
 # 1. Clone the repository
-git clone https://github.com/CipherHitro/reSource.git
+git clone https://github.com/yashviPayal/reSource.git
 cd reSource
 
 # 2. Start all backend microservices, databases & RabbitMQ
@@ -97,7 +97,7 @@ npm run dev
 #### 🐧 Linux / macOS (Bash)
 ```bash
 # 1. Clone the repository
-git clone https://github.com/CipherHitro/reSource.git
+git clone https://github.com/yashviPayal/reSource.git
 cd reSource
 
 # 2. Start all backend microservices, databases & RabbitMQ
