@@ -2,11 +2,13 @@ import 'dotenv/config'
 import express from 'express'
 import cors from 'cors'
 import helmet from 'helmet'
+import cookieParser from 'cookie-parser'
+import bcrypt from 'bcryptjs'
+import jwt from 'jsonwebtoken'
 import pg from 'pg'
-import { CognitoJwtVerifier } from 'aws-jwt-verify'
 import { Resend } from 'resend'
 import { pathToFileURL } from 'node:url'
-import { validateResource } from './validation.js'
+import { validateLogin, validateRegister, validateResource } from './validation.js'
 
 const { Pool } = pg
 const app = express()
@@ -16,19 +18,33 @@ const FRONTEND_URLS = (process.env.FRONTEND_URL || 'http://localhost:5173')
   .map(value => value.trim().replace(/\/+$/, ''))
   .filter(Boolean)
 const APP_NAME = process.env.APP_NAME || 'reSource'
+const NODE_ENV = process.env.NODE_ENV || 'development'
+const isProduction = NODE_ENV === 'production'
 const databaseUrl = process.env.DATABASE_URL
-const userPoolId = process.env.COGNITO_USER_POOL_ID
-const clientId = process.env.COGNITO_CLIENT_ID
+const jwtSecret = process.env.JWT_SECRET || (isProduction ? '' : 'dev_only_resource_jwt_secret_change_me')
+const jwtExpiresIn = process.env.JWT_EXPIRES_IN || '7d'
 const resendApiKey = process.env.RESEND_API_KEY
 const resendFrom = process.env.RESEND_FROM_EMAIL || `${APP_NAME} <noreply@example.com>`
-const verifier = userPoolId && clientId
-  ? CognitoJwtVerifier.create({ userPoolId, clientId, tokenUse: 'access' })
-  : null
 const resend = resendApiKey ? new Resend(resendApiKey) : null
+const BCRYPT_SALT_ROUNDS = 10
+const AUTH_COOKIE_NAME = 'token'
+const cookieOptions = {
+  httpOnly: true,
+  secure: isProduction,
+  sameSite: isProduction ? 'none' : 'lax',
+  maxAge: 7 * 24 * 60 * 60 * 1000,
+}
 
 if (!databaseUrl) console.warn('DATABASE_URL is not set. Configure it in the backend environment.')
-if (!verifier) console.warn('Cognito auth is not configured. Protected endpoints will return 503 until COGNITO_USER_POOL_ID and COGNITO_CLIENT_ID are set.')
+if (!process.env.JWT_SECRET) {
+  if (isProduction) {
+    console.warn('JWT_SECRET is not set in production! Authentication endpoints will return 503 until JWT_SECRET is configured.')
+  } else {
+    console.warn('JWT_SECRET is not set. Using a development-only fallback secret.')
+  }
+}
 if (!resend) console.warn('RESEND_API_KEY is not set. Email notifications are disabled.')
+
 const pool = new Pool({
   connectionString: databaseUrl,
   ssl: process.env.DATABASE_SSL === 'true' ? { rejectUnauthorized: false } : undefined,
@@ -37,9 +53,7 @@ const pool = new Pool({
   connectionTimeoutMillis: 5000,
 })
 
-app.disable('x-powered-by')
-app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }))
-app.use(cors({
+const corsOptions = {
   origin(origin, callback) {
     if (!origin) return callback(null, true)
     const normalized = origin.replace(/\/+$/, '')
@@ -47,7 +61,8 @@ app.use(cors({
       FRONTEND_URLS.includes('*') ||
       FRONTEND_URLS.includes(normalized) ||
       normalized.endsWith('.vercel.app') ||
-      normalized.includes('localhost')
+      normalized.includes('localhost') ||
+      normalized.includes('127.0.0.1')
     ) {
       return callback(null, true)
     }
@@ -57,16 +72,54 @@ app.use(cors({
   methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
   optionsSuccessStatus: 200,
-}))
-app.options('*', cors())
+}
+
+app.disable('x-powered-by')
+app.set('trust proxy', 1)
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }))
+app.use(cors(corsOptions))
+app.options('*', cors(corsOptions))
+app.use(cookieParser())
 app.use(express.json({ limit: '32kb' }))
 
-async function requireAuth(req, res, next) {
-  if (!verifier) return res.status(503).json({ error: 'Authentication is not configured yet. Set the Cognito environment variables and restart the API.' })
+function signUserToken(user) {
+  return jwt.sign(
+    {
+      sub: String(user.id),
+      userId: Number(user.id),
+      name: user.name,
+      email: user.email,
+    },
+    jwtSecret,
+    { expiresIn: jwtExpiresIn },
+  )
+}
+
+function extractToken(req) {
+  const cookieToken = req.cookies?.[AUTH_COOKIE_NAME]
+  if (cookieToken) return cookieToken
   const match = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '')
-  if (!match) return res.status(401).json({ error: 'Please sign in to continue.' })
+  return match ? match[1] : null
+}
+
+function requireAuth(req, res, next) {
+  if (!jwtSecret) {
+    return res.status(503).json({ error: 'Authentication is not configured yet. Set JWT_SECRET and restart the API.' })
+  }
+  const token = extractToken(req)
+  if (!token) return res.status(401).json({ error: 'Please sign in to continue.' })
   try {
-    req.auth = await verifier.verify(match[1])
+    const decoded = jwt.verify(token, jwtSecret)
+    const userId = Number(decoded.userId ?? decoded.sub)
+    if (!Number.isFinite(userId) || userId <= 0) {
+      return res.status(401).json({ error: 'Your session is invalid or expired. Please sign in again.' })
+    }
+    req.auth = {
+      sub: String(decoded.sub ?? userId),
+      userId,
+      name: typeof decoded.name === 'string' ? decoded.name : '',
+      email: typeof decoded.email === 'string' ? decoded.email : '',
+    }
     return next()
   } catch {
     return res.status(401).json({ error: 'Your session is invalid or expired. Please sign in again.' })
@@ -76,10 +129,108 @@ async function requireAuth(req, res, next) {
 app.get('/health', async (_req, res) => {
   try {
     await pool.query('SELECT 1')
-    res.json({ status: 'ok', service: 'resource-service', database: 'connected', authentication: verifier ? 'configured' : 'not-configured', timestamp: new Date().toISOString() })
+    res.json({
+      status: 'ok',
+      service: 'resource-service',
+      database: 'connected',
+      authentication: jwtSecret ? 'configured' : 'not-configured',
+      emailNotifications: resend ? 'configured' : 'disabled',
+      timestamp: new Date().toISOString(),
+    })
   } catch {
     res.status(503).json({ status: 'degraded', service: 'resource-service', database: 'disconnected' })
   }
+})
+
+app.post('/api/auth/register', async (req, res, next) => {
+  try {
+    if (!jwtSecret) {
+      return res.status(503).json({ error: 'Authentication is not configured yet. Set JWT_SECRET and restart the API.' })
+    }
+    const { errors, value } = validateRegister(req.body)
+    if (errors.length) return res.status(400).json({ error: errors.join(' ') })
+
+    const exists = await pool.query('SELECT 1 FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1', [value.email])
+    if (exists.rowCount) {
+      return res.status(409).json({ error: 'An account with this email address already exists.' })
+    }
+
+    const passwordHash = await bcrypt.hash(value.password, BCRYPT_SALT_ROUNDS)
+    const result = await pool.query(
+      `INSERT INTO users (name, email, password_hash)
+       VALUES ($1, LOWER($2), $3)
+       RETURNING id, name, email, created_at`,
+      [value.name, value.email, passwordHash],
+    )
+    const user = result.rows[0]
+    const token = signUserToken(user)
+    res.cookie(AUTH_COOKIE_NAME, token, cookieOptions)
+    res.status(201).json({
+      success: true,
+      message: 'User registered successfully.',
+      user: { id: user.id, name: user.name, email: user.email, createdAt: user.created_at },
+      token,
+    })
+  } catch (error) {
+    if (error.code === '23505') return res.status(409).json({ error: 'An account with this email address already exists.' })
+    next(error)
+  }
+})
+
+app.post('/api/auth/login', async (req, res, next) => {
+  try {
+    if (!jwtSecret) {
+      return res.status(503).json({ error: 'Authentication is not configured yet. Set JWT_SECRET and restart the API.' })
+    }
+    const { errors, value } = validateLogin(req.body)
+    if (errors.length) return res.status(400).json({ error: errors.join(' ') })
+
+    const result = await pool.query(
+      'SELECT id, name, email, password_hash, created_at FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+      [value.email],
+    )
+    const user = result.rows[0]
+    if (!user) return res.status(401).json({ error: 'Invalid email or password.' })
+
+    const valid = await bcrypt.compare(value.password, user.password_hash)
+    if (!valid) return res.status(401).json({ error: 'Invalid email or password.' })
+
+    const token = signUserToken(user)
+    res.cookie(AUTH_COOKIE_NAME, token, cookieOptions)
+    res.json({
+      success: true,
+      message: 'Login successful.',
+      user: { id: user.id, name: user.name, email: user.email, createdAt: user.created_at },
+      token,
+    })
+  } catch (error) { next(error) }
+})
+
+app.post('/api/auth/logout', (_req, res) => {
+  const { maxAge: _maxAge, ...clearOpts } = cookieOptions
+  res.clearCookie(AUTH_COOKIE_NAME, clearOpts)
+  res.json({ success: true, message: 'Logged out successfully.' })
+})
+
+app.get('/api/auth/me', requireAuth, async (req, res, next) => {
+  try {
+    const result = await pool.query(
+      'SELECT id, name, email, created_at, updated_at FROM users WHERE id = $1 LIMIT 1',
+      [req.auth.userId],
+    )
+    if (!result.rowCount) return res.status(404).json({ error: 'User profile not found.' })
+    const user = result.rows[0]
+    res.json({
+      success: true,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        createdAt: user.created_at,
+        updatedAt: user.updated_at,
+      },
+    })
+  } catch (error) { next(error) }
 })
 
 app.get('/api/resources', async (req, res, next) => {
@@ -123,13 +274,12 @@ app.post('/api/resources', requireAuth, async (req, res, next) => {
   try {
     const { errors, value } = validateResource(req.body)
     if (errors.length) return res.status(400).json({ error: errors.join(' ') })
-    // owner_email is sent by the client from Cognito user attributes
-    const ownerEmail = typeof req.body.owner_email === 'string' ? req.body.owner_email.trim().slice(0, 254) : null
+    const ownerEmail = (req.auth.email || (typeof req.body.owner_email === 'string' ? req.body.owner_email.trim() : '')).slice(0, 254) || null
     const result = await pool.query(
-      `INSERT INTO resources (title, category, action, condition, location, description, owner_sub, owner_email)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `INSERT INTO resources (title, category, action, condition, location, description, owner_id, owner_sub, owner_email)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        RETURNING id, title, category, action, condition, location, description, status, created_at`,
-      [value.title, value.category, value.action, value.condition, value.location, value.description, req.auth.sub, ownerEmail],
+      [value.title, value.category, value.action, value.condition, value.location, value.description, req.auth.userId, req.auth.sub, ownerEmail],
     )
     res.status(201).json({ message: 'Listing created.', resource: result.rows[0] })
   } catch (error) { next(error) }
@@ -138,7 +288,10 @@ app.post('/api/resources', requireAuth, async (req, res, next) => {
 app.delete('/api/resources/:id', requireAuth, async (req, res, next) => {
   try {
     if (!/^\d+$/.test(req.params.id)) return res.status(400).json({ error: 'Invalid resource ID.' })
-    const result = await pool.query('DELETE FROM resources WHERE id = $1 AND owner_sub = $2 RETURNING id', [req.params.id, req.auth.sub])
+    const result = await pool.query(
+      'DELETE FROM resources WHERE id = $1 AND (owner_id = $2 OR owner_sub = $3) RETURNING id',
+      [req.params.id, req.auth.userId, req.auth.sub],
+    )
     if (!result.rowCount) {
       const exists = await pool.query('SELECT 1 FROM resources WHERE id = $1', [req.params.id])
       if (!exists.rowCount) return res.status(404).json({ error: 'Resource not found.' })
@@ -148,30 +301,34 @@ app.delete('/api/resources/:id', requireAuth, async (req, res, next) => {
   } catch (error) { next(error) }
 })
 
-app.post('/api/resources/:id/claims', requireAuth, async (req, res, next) => {
+async function createClaimHandler(req, res, next) {
   try {
-    if (!/^\d+$/.test(req.params.id)) return res.status(400).json({ error: 'Invalid resource ID.' })
+    const resourceId = req.params.id ?? req.body?.resource_id
+    if (!/^\d+$/.test(String(resourceId || ''))) return res.status(400).json({ error: 'Invalid resource ID.' })
     const message = typeof req.body?.message === 'string' ? req.body.message.trim() : ''
     if (message.length > 500) return res.status(400).json({ error: 'Message must be 500 characters or fewer.' })
-    // Prefer the display name sent by the client (from Cognito name attribute) over the raw sub
-    const requesterName = String(req.body?.requester_name || req.auth.username || req.auth.sub).trim().slice(0, 100)
-    const requesterEmail = typeof req.body?.requester_email === 'string' ? req.body.requester_email.trim().slice(0, 254) : null
+    const requesterName = String(req.body?.requester_name || req.auth.name || req.auth.email || req.auth.sub).trim().slice(0, 100)
+    const requesterEmail = (req.auth.email || (typeof req.body?.requester_email === 'string' ? req.body.requester_email.trim() : '')).slice(0, 254) || null
     const result = await pool.query(
-      `INSERT INTO claims (resource_id, requester_name, requester_email, requester_sub, message)
-       SELECT id, $2, $3, $4::text, $5 FROM resources WHERE id = $1 AND status = 'available' AND owner_sub IS DISTINCT FROM $4::text
-       RETURNING id, resource_id, requester_name, requester_email, status, created_at`,
-      [req.params.id, requesterName, requesterEmail, req.auth.sub, message],
+      `INSERT INTO claims (resource_id, resource_title, requester_id, requester_name, requester_email, requester_sub, owner_id, owner_email, message)
+       SELECT id, title, $2, $3, $4, $5::text, owner_id, owner_email, $6
+       FROM resources
+       WHERE id = $1 AND status = 'available' AND owner_id IS DISTINCT FROM $2 AND owner_sub IS DISTINCT FROM $5::text
+       RETURNING id, resource_id, resource_title, requester_name, requester_email, status, created_at`,
+      [resourceId, req.auth.userId, requesterName, requesterEmail, req.auth.sub, message],
     )
     if (!result.rowCount) {
-      const exists = await pool.query('SELECT status, owner_sub FROM resources WHERE id = $1', [req.params.id])
+      const exists = await pool.query('SELECT status, owner_id, owner_sub FROM resources WHERE id = $1', [resourceId])
       if (!exists.rowCount) return res.status(404).json({ error: 'Resource not found.' })
-      if (exists.rows[0].owner_sub === req.auth.sub) return res.status(409).json({ error: 'You cannot request your own listing.' })
+      const row = exists.rows[0]
+      if (Number(row.owner_id) === req.auth.userId || row.owner_sub === req.auth.sub) {
+        return res.status(409).json({ error: 'You cannot request your own listing.' })
+      }
       return res.status(409).json({ error: 'This item is no longer available for requests.' })
     }
 
-    // Fire-and-forget: notify the owner by email
     if (resend) {
-      pool.query('SELECT title, owner_email FROM resources WHERE id = $1', [req.params.id])
+      pool.query('SELECT title, owner_email FROM resources WHERE id = $1', [resourceId])
         .then(async ({ rows }) => {
           const resource = rows[0]
           if (!resource?.owner_email) return
@@ -202,10 +359,9 @@ app.post('/api/resources/:id/claims', requireAuth, async (req, res, next) => {
     if (error.code === '23505') return res.status(409).json({ error: 'You already have a pending request for this item.' })
     next(error)
   }
-})
+}
 
-// Returns both received requests (on listings I own) and sent requests (listings I requested)
-app.get('/api/my/claims', requireAuth, async (req, res, next) => {
+async function getMyClaimsHandler(req, res, next) {
   try {
     const received = await pool.query(
       `SELECT
@@ -221,9 +377,9 @@ app.get('/api/my/claims', requireAuth, async (req, res, next) => {
          c.created_at
        FROM claims c
        JOIN resources r ON r.id = c.resource_id
-       WHERE r.owner_sub = $1
+       WHERE r.owner_id = $1 OR r.owner_sub = $2 OR c.owner_id = $1
        ORDER BY c.created_at DESC`,
-      [req.auth.sub],
+      [req.auth.userId, req.auth.sub],
     )
 
     const sent = await pool.query(
@@ -240,20 +396,20 @@ app.get('/api/my/claims', requireAuth, async (req, res, next) => {
          c.created_at
        FROM claims c
        JOIN resources r ON r.id = c.resource_id
-       WHERE c.requester_sub = $1
+       WHERE c.requester_id = $1 OR c.requester_sub = $2
        ORDER BY c.created_at DESC`,
-      [req.auth.sub],
+      [req.auth.userId, req.auth.sub],
     )
 
     res.json({
       received: received.rows,
       sent: sent.rows,
-      claims: received.rows, // Backward compatibility
+      claims: received.rows,
     })
   } catch (error) { next(error) }
-})
+}
 
-app.patch('/api/my/claims/:id', requireAuth, async (req, res, next) => {
+async function updateClaimStatusHandler(req, res, next) {
   try {
     if (!/^\d+$/.test(req.params.id)) return res.status(400).json({ error: 'Invalid claim ID.' })
     const { status } = req.body || {}
@@ -262,11 +418,11 @@ app.patch('/api/my/claims/:id', requireAuth, async (req, res, next) => {
     }
     const result = await pool.query(
       `UPDATE claims c
-       SET status = $1
+       SET status = $1, updated_at = NOW()
        FROM resources r
-       WHERE c.id = $2 AND c.resource_id = r.id AND r.owner_sub = $3
+       WHERE c.id = $2 AND c.resource_id = r.id AND (r.owner_id = $3 OR r.owner_sub = $4 OR c.owner_id = $3)
        RETURNING c.id, c.resource_id, r.title AS resource_title, c.requester_name, c.requester_email, c.status, c.created_at`,
-      [status, req.params.id, req.auth.sub],
+      [status, req.params.id, req.auth.userId, req.auth.sub],
     )
     if (!result.rowCount) {
       return res.status(404).json({ error: 'Claim not found or you do not have permission to manage it.' })
@@ -276,7 +432,6 @@ app.patch('/api/my/claims/:id', requireAuth, async (req, res, next) => {
       await pool.query('UPDATE resources SET status = $1 WHERE id = $2', ['reserved', updatedClaim.resource_id])
     }
 
-    // Fire-and-forget: email the requester about their request approval/rejection
     if (resend && updatedClaim.requester_email) {
       const isApproved = status === 'approved'
       const title = updatedClaim.resource_title || 'Item'
@@ -310,17 +465,39 @@ app.patch('/api/my/claims/:id', requireAuth, async (req, res, next) => {
 
     res.json({ message: `Claim marked as ${status}.`, claim: updatedClaim })
   } catch (error) { next(error) }
-})
+}
+
+app.post('/api/resources/:id/claims', requireAuth, createClaimHandler)
+app.post('/api/claims/:id', requireAuth, createClaimHandler)
+app.post('/api/claims', requireAuth, createClaimHandler)
+
+app.get('/api/my/claims', requireAuth, getMyClaimsHandler)
+app.get('/api/claims/my', requireAuth, getMyClaimsHandler)
+
+app.patch('/api/my/claims/:id', requireAuth, updateClaimStatusHandler)
+app.patch('/api/claims/:id/status', requireAuth, updateClaimStatusHandler)
+app.patch('/api/claims/:id', requireAuth, updateClaimStatusHandler)
 
 app.use((_req, res) => res.status(404).json({ error: 'Endpoint not found.' }))
 app.use((error, _req, res, _next) => {
-  if (error.message === 'Origin is not allowed by CORS.') return res.status(403).json({ error: error.message })
+  if (error.message && error.message.includes('is not allowed by CORS')) return res.status(403).json({ error: error.message })
   if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'Request body contains invalid JSON.' })
   console.error('API error:', error)
   res.status(500).json({ error: 'Something went wrong. Please try again.' })
 })
 
 export async function initializeDatabase() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+      name VARCHAR(100) NOT NULL,
+      email VARCHAR(254) NOT NULL UNIQUE,
+      password_hash VARCHAR(255) NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `)
+  await pool.query('CREATE INDEX IF NOT EXISTS idx_users_email ON users (LOWER(email))')
   await pool.query(`
     CREATE TABLE IF NOT EXISTS resources (
       id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -331,12 +508,16 @@ export async function initializeDatabase() {
       location VARCHAR(120) NOT NULL,
       description VARCHAR(1000) NOT NULL DEFAULT '',
       status VARCHAR(20) NOT NULL DEFAULT 'available' CHECK (status IN ('available','reserved','completed')),
+      owner_id BIGINT,
       owner_sub VARCHAR(100),
+      owner_email VARCHAR(254),
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `)
+  await pool.query('ALTER TABLE resources ADD COLUMN IF NOT EXISTS owner_id BIGINT')
   await pool.query('ALTER TABLE resources ADD COLUMN IF NOT EXISTS owner_sub VARCHAR(100)')
   await pool.query('ALTER TABLE resources ADD COLUMN IF NOT EXISTS owner_email VARCHAR(254)')
+  await pool.query('CREATE INDEX IF NOT EXISTS idx_resources_owner ON resources (owner_id)')
   await pool.query('CREATE INDEX IF NOT EXISTS resources_owner_sub_idx ON resources (owner_sub)')
   await pool.query('CREATE INDEX IF NOT EXISTS resources_status_created_idx ON resources (status, created_at DESC)')
   await pool.query('CREATE INDEX IF NOT EXISTS resources_category_idx ON resources (category)')
@@ -344,16 +525,30 @@ export async function initializeDatabase() {
     CREATE TABLE IF NOT EXISTS claims (
       id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
       resource_id BIGINT NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+      resource_title VARCHAR(120),
+      requester_id BIGINT,
       requester_name VARCHAR(100) NOT NULL,
       requester_email VARCHAR(254),
       requester_sub VARCHAR(100),
+      owner_id BIGINT,
+      owner_email VARCHAR(254),
       message VARCHAR(500) NOT NULL DEFAULT '',
       status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `)
+  await pool.query('ALTER TABLE claims ADD COLUMN IF NOT EXISTS resource_title VARCHAR(120)')
+  await pool.query('ALTER TABLE claims ADD COLUMN IF NOT EXISTS requester_id BIGINT')
   await pool.query('ALTER TABLE claims ADD COLUMN IF NOT EXISTS requester_sub VARCHAR(100)')
+  await pool.query('ALTER TABLE claims ADD COLUMN IF NOT EXISTS owner_id BIGINT')
+  await pool.query('ALTER TABLE claims ADD COLUMN IF NOT EXISTS owner_email VARCHAR(254)')
+  await pool.query('ALTER TABLE claims ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()')
   await pool.query('ALTER TABLE claims ALTER COLUMN requester_email DROP NOT NULL')
+  await pool.query('CREATE INDEX IF NOT EXISTS idx_claims_owner ON claims (owner_id)')
+  await pool.query('CREATE INDEX IF NOT EXISTS idx_claims_requester ON claims (requester_id)')
+  await pool.query('CREATE INDEX IF NOT EXISTS idx_claims_resource ON claims (resource_id)')
+  await pool.query("CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_pending_unique ON claims (resource_id, requester_id) WHERE status = 'pending' AND requester_id IS NOT NULL")
   await pool.query("CREATE UNIQUE INDEX IF NOT EXISTS claims_one_pending_per_user_idx ON claims (resource_id, requester_sub) WHERE status = 'pending' AND requester_sub IS NOT NULL")
   await pool.query("CREATE UNIQUE INDEX IF NOT EXISTS claims_one_pending_per_email_idx ON claims (resource_id, LOWER(requester_email)) WHERE status = 'pending' AND requester_email IS NOT NULL")
   const count = await pool.query('SELECT COUNT(*)::int AS count FROM resources')

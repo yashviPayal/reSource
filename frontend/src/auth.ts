@@ -1,8 +1,14 @@
-const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:4000/api').replace(/\/$/, '')
-
-export const authConfigured = true
+const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:4001/api').replace(/\/$/, '')
 
 export type AppUser = { userId: string; username: string; email?: string }
+
+function toAppUser(user: { id: string | number; name?: string; email?: string }): AppUser {
+  return {
+    userId: String(user.id),
+    username: user.name || user.email?.split('@')[0] || 'User',
+    email: user.email,
+  }
+}
 
 export async function currentAppUser(): Promise<AppUser | null> {
   const token = authToken()
@@ -13,7 +19,7 @@ export async function currentAppUser(): Promise<AppUser | null> {
       headers: {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(15000),
     })
 
     if (!response.ok) {
@@ -27,23 +33,14 @@ export async function currentAppUser(): Promise<AppUser | null> {
     const data = await response.json()
     if (data.user) {
       localStorage.setItem('auth_user', JSON.stringify(data.user))
-      return {
-        userId: String(data.user.id),
-        username: data.user.name || data.user.email?.split('@')[0] || 'User',
-        email: data.user.email,
-      }
+      return toAppUser(data.user)
     }
     return null
   } catch {
     const cached = localStorage.getItem('auth_user')
-    if (cached) {
+    if (cached && token) {
       try {
-        const parsed = JSON.parse(cached)
-        return {
-          userId: String(parsed.id),
-          username: parsed.name,
-          email: parsed.email,
-        }
+        return toAppUser(JSON.parse(cached))
       } catch {
         return null
       }
@@ -60,11 +57,12 @@ export function authToken(): string | null {
   }
 }
 
-export async function registerUser(email: string, password: string, name: string) {
+export async function registerUser(email: string, password: string, name: string): Promise<AppUser> {
   const response = await fetch(`${API_URL}/auth/register`, {
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(15000),
     body: JSON.stringify({
       email: email.trim().toLowerCase(),
       password,
@@ -82,24 +80,17 @@ export async function registerUser(email: string, password: string, name: string
   }
   if (data.user) {
     localStorage.setItem('auth_user', JSON.stringify(data.user))
+    return toAppUser(data.user)
   }
-
-  return {
-    isSignUpComplete: true,
-    nextStep: { signUpStep: 'DONE' as 'DONE' | 'CONFIRM_SIGN_UP' },
-    user: data.user,
-  }
+  throw new Error('Unexpected registration response from server.')
 }
 
-export async function confirmUser(_email: string, _code: string) {
-  return { isSignUpComplete: true, nextStep: { signUpStep: 'DONE' as 'DONE' | 'CONFIRM_SIGN_UP' } }
-}
-
-export async function loginUser(email: string, password: string) {
+export async function loginUser(email: string, password: string): Promise<AppUser> {
   const response = await fetch(`${API_URL}/auth/login`, {
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(15000),
     body: JSON.stringify({
       email: email.trim().toLowerCase(),
       password,
@@ -116,20 +107,21 @@ export async function loginUser(email: string, password: string) {
   }
   if (data.user) {
     localStorage.setItem('auth_user', JSON.stringify(data.user))
+    return toAppUser(data.user)
   }
-
-  return {
-    isSignedIn: true,
-    nextStep: { signInStep: 'DONE' as 'DONE' | 'CONFIRM_SIGN_UP' },
-    user: data.user,
-  }
+  throw new Error('Unexpected login response from server.')
 }
 
 export async function logoutUser() {
+  const token = authToken()
   try {
     await fetch(`${API_URL}/auth/logout`, {
       method: 'POST',
       credentials: 'include',
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      signal: AbortSignal.timeout(10000),
     })
   } catch {
     // Ignore network error on logout

@@ -2,6 +2,8 @@ export const CATEGORIES = ['Books & Paper', 'Clothing', 'Electronics', 'Furnitur
 export const ACTIONS = ['Donate', 'Reuse', 'Repair', 'Recycle']
 export const CONDITIONS = ['New', 'Like new', 'Good', 'Needs repair']
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
 export function validateResource(body = {}) {
   const errors = []
   const title = typeof body.title === 'string' ? body.title.trim() : ''
@@ -25,7 +27,27 @@ export function validateClaim(body = {}) {
   const message = typeof body.message === 'string' ? body.message.trim() : ''
   const errors = []
   if (!name || name.length > 100) errors.push('Enter a name of 1 to 100 characters.')
-  if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) errors.push('Enter a valid email address.')
+  if (!email || email.length > 254 || !EMAIL_REGEX.test(email)) errors.push('Enter a valid email address.')
   if (message.length > 500) errors.push('Message must be 500 characters or fewer.')
   return { errors, value: { name, email, message } }
+}
+
+export function validateRegister(body = {}) {
+  const name = typeof body.name === 'string' ? body.name.trim() : ''
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+  const password = typeof body.password === 'string' ? body.password : ''
+  const errors = []
+  if (!name || name.length > 100) errors.push('Name is required and must be 100 characters or fewer.')
+  if (!email || email.length > 254 || !EMAIL_REGEX.test(email)) errors.push('Enter a valid email address.')
+  if (password.length < 8 || password.length > 128) errors.push('Password must be between 8 and 128 characters.')
+  return { errors, value: { name, email, password } }
+}
+
+export function validateLogin(body = {}) {
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+  const password = typeof body.password === 'string' ? body.password : ''
+  const errors = []
+  if (!email || email.length > 254 || !EMAIL_REGEX.test(email)) errors.push('Enter a valid email address.')
+  if (!password || password.length > 128) errors.push('Password is required.')
+  return { errors, value: { email, password } }
 }
